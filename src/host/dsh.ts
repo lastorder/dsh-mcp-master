@@ -2,8 +2,8 @@
  * Minimal structural types for the DSH Host services this plugin touches.
  *
  * Profile plugins cannot import `@deepseek-ai/*` packages, so these mirror
- * only the members used here (verified against DSH 0.2.x through
- * `cordis_inspect_query` and the shipped package sources).
+ * only the members used here (verified against DSH 0.2.x through 0.4.0-rc.2
+ * through `cordis_inspect_query` and the shipped package sources).
  */
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -77,10 +77,24 @@ export interface AgentRegistry {
   get(id: string): Agent | undefined;
 }
 
+/** The authenticated caller WebServer passes to an admitted route. */
+export interface PeerScope {
+  readonly principal?: { readonly kind?: string };
+}
+
+export interface WebAuthRequest {
+  readonly url: URL;
+}
+
+export type WebAuthPolicy = 'anonymous' | 'required' | 'deny';
+export type WebAuthenticationRule = WebAuthPolicy | ((request: WebAuthRequest) => WebAuthPolicy);
+
 export interface WebRoute {
   kind: 'exact' | 'prefix';
   path: string;
-  handler(req: IncomingMessage, res: ServerResponse): Promise<void> | void;
+  handler(req: IncomingMessage, res: ServerResponse, peer?: PeerScope): Promise<void> | void;
+  /** DSH 0.4+ admits the route before dispatch; older WebServers ignore this field. */
+  auth?: WebAuthenticationRule;
 }
 
 export interface WebServer {
@@ -88,18 +102,39 @@ export interface WebServer {
 }
 
 export interface Connection {
-  /** HTTP status to answer with when the request is untrusted/unauthenticated. */
-  requestRejection(request: IncomingMessage): number | undefined;
+  /**
+   * DSH < 0.4: HTTP status to answer with when the request is
+   * untrusted/unauthenticated. Removed in 0.4, where WebServer admits routes.
+   */
+  requestRejection?(request: IncomingMessage): number | undefined;
 }
 
 export interface WorkspaceRecord {
   readonly id: string;
-  readonly path: string;
+  /** DSH < 0.4: the workspace directory. Removed in 0.4. */
+  readonly path?: string;
+  /** DSH 0.4+: environment holding this workspace's directories. */
+  readonly defaultEnvironmentId?: string;
   readonly title?: string;
+}
+
+export interface EnvironmentRecord {
+  readonly resources: readonly { readonly kind: string; readonly path?: string }[];
+}
+
+export interface EnvironmentStore {
+  get(id: string): EnvironmentRecord | undefined;
 }
 
 export interface WorkspaceRegistry {
   list(): WorkspaceRecord[];
+  /** DSH 0.4+: environments owned by the workspaces. */
+  environments?: EnvironmentStore;
+}
+
+/** DSH 0.4+: the committed directory a Session works in. */
+export interface WorkingDirectoryService {
+  get(session: Agent['session']): string;
 }
 
 export interface AttachmentStore {

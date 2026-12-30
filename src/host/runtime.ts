@@ -23,7 +23,7 @@ import {
   configStamp, displayPath, findConfigRoot, launchKey, loadCatalog,
   type ConfigFileInfo, type ServerSpec, type WorkspaceConfig,
 } from './config.ts';
-import type { Agent, Logger, ToolDefinition, ToolExecution, ToolRegistry } from './dsh.ts';
+import type { Agent, Logger, ToolDefinition, ToolExecution, ToolRegistry, WorkingDirectoryService } from './dsh.ts';
 import { baseEnv } from './env.ts';
 import { NO_AUTH, openLegacySse, openStreamableHttp, type HttpAuth } from './http.ts';
 import {
@@ -96,6 +96,18 @@ function errorText(error: unknown): string {
 function canonical(path: string): string {
   try { return realpathSync(path); } catch { return resolve(path); }
 }
+
+// [AGC:START] tool=Cb author=chengyq updated_at=20261230145926星期三
+/** Committed working directory for an agent's session across DSH 0.4+ and earlier releases. */
+export function sessionCwd(agent: Agent, workingDirectory: WorkingDirectoryService | undefined): string | undefined {
+  try {
+    const cwd = workingDirectory && agent?.session ? workingDirectory.get(agent.session) : undefined;
+    if (typeof cwd === 'string' && cwd) return cwd;
+  } catch {}
+  const legacy = agent?.session?.header?.cwd;
+  return typeof legacy === 'string' && legacy ? legacy : undefined;
+}
+// [AGC:END] updated_at=20261230145926星期三
 
 function hasAuthorizationHeader(headers: Record<string, string> | undefined): boolean {
   return Object.keys(headers ?? {}).some((k) => k.toLowerCase() === 'authorization');
@@ -927,8 +939,10 @@ export class McpMasterManager {
   async attachAgent(agent: Agent, signal?: AbortSignal): Promise<void> {
     if (this.disposed || this.agentRoots.has(agent)) return;
     const header = agent?.session?.header as { cwd?: string; parentSession?: string } | undefined;
-    const cwd = header?.cwd;
-    if (typeof cwd !== 'string' || !cwd || !isAbsolute(cwd)) return;
+    // [AGC:START] tool=Cb author=chengyq updated_at=20261230145926星期三
+    const cwd = sessionCwd(agent, this.services.get('workingDirectory'));
+    if (!cwd || !isAbsolute(cwd)) return;
+    // [AGC:END] updated_at=20261230145926星期三
     const ws = this.workspaceFor(cwd);
     if (!ws) return;
     this.agentRoots.set(agent, ws.root);
