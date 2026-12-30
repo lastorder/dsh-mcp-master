@@ -6,9 +6,11 @@
 
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
+// [AGC:START] tool=Cb author=chengyq updated_at=20261230145925星期三
 import type {
-  AttachmentStore, ContentBlock, Disposer, ModelInfoRegistry, ToolDefinition, ToolExecution,
+  AttachmentStore, ContentBlock, Disposer, ModelInfoRegistry, ToolDefinition, ToolExecution, WorkingDirectoryService,
 } from './dsh.ts';
+// [AGC:END] updated_at=20261230145925星期三
 import type { McpTool } from './jsonrpc.ts';
 import { sanitizeInputSchema } from './schema.ts';
 
@@ -95,6 +97,9 @@ function decodeImage(block: McpBlock): { data: Buffer; mediaType: string } {
 export interface ToolServices {
   get(name: 'attachments'): AttachmentStore | undefined;
   get(name: 'llm'): ModelInfoRegistry | undefined;
+  // [AGC:START] tool=Cb author=chengyq updated_at=20261230145925星期三
+  get(name: 'workingDirectory'): WorkingDirectoryService | undefined;
+  // [AGC:END] updated_at=20261230145925星期三
 }
 
 /** Store images durably when the routed model accepts image input; otherwise text placeholders. */

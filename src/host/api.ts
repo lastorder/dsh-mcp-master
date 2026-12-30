@@ -22,8 +22,10 @@ import {
   API_BASE, CSRF_HEADER, MAX_WAIT_MS, OAUTH_CALLBACK_PATH, ROUTE_PREFIX,
   type ActionResponse, type ServerAction, type SessionAction, type WorkspaceAction,
 } from '../shared/types.ts';
-import type { Connection, Logger, WebRoute } from './dsh.ts';
-import { TrustRequiredError, type McpMasterManager, type WorkspaceRuntime } from './runtime.ts';
+import type { Connection, Logger, PeerScope, WebRoute } from './dsh.ts';
+// [AGC:START] tool=Cb author=chengyq updated_at=20261230145928星期三
+import { TrustRequiredError, redact, type McpMasterManager, type WorkspaceRuntime } from './runtime.ts';
+// [AGC:END] updated_at=20261230145928星期三
 
 const MAX_BODY = 64 * 1024;
 const SESSION_ID = /^[A-Za-z0-9._:-]{1,160}$/;
@@ -102,14 +104,23 @@ function str(value: unknown): string {
 export function createRoute(deps: ApiDeps): WebRoute {
   const { manager, logger } = deps;
 
-  function authorize(req: IncomingMessage, mutating: boolean): void {
+  function authorize(req: IncomingMessage, mutating: boolean, peer?: PeerScope): void {
     const connection = deps.connection();
-    if (connection) {
+    // [AGC:START] tool=Cb author=chengyq updated_at=20261230145928星期三
+    if (connection && typeof connection.requestRejection === 'function') {
+      // DSH < 0.4: the plugin owned the connection fence on its route.
       const rejection = connection.requestRejection(req);
       if (rejection !== undefined) throw new HttpError(rejection, 'request rejected by the Harness connection policy');
+    } else if (peer !== undefined) {
+      // DSH 0.4+: WebServer admitted `auth: 'required'` and supplies the Peer.
+      const kind = peer.principal?.kind;
+      if (kind !== undefined && kind !== 'owner') throw new HttpError(403, 'owner access is required');
+    } else if (connection) {
+      throw new HttpError(401, 'authentication is required');
     } else if (!isLoopbackHost(req)) {
       throw new HttpError(403, 'only loopback requests are accepted');
     }
+    // [AGC:END] updated_at=20261230145928星期三
     // A custom header cannot be sent cross-origin without a CORS preflight, which this route never grants.
     if (mutating && req.headers[CSRF_HEADER] !== '1') throw new HttpError(403, `missing ${CSRF_HEADER} header`);
   }
@@ -196,19 +207,13 @@ export function createRoute(deps: ApiDeps): WebRoute {
     return respond(ws, sessionId);
   }
 
-  async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  async function handle(req: IncomingMessage, res: ServerResponse, peer?: PeerScope): Promise<void> {
     const url = new URL(req.url ?? '/', 'http://localhost');
     const path = url.pathname;
 
     if (path === OAUTH_CALLBACK_PATH) {
       if (req.method !== 'GET') throw new HttpError(405, 'GET only');
-      const state = url.searchParams.get('state') ?? '';
-      const outcome = await manager.completeSignIn(state, url.searchParams.get('code'), url.searchParams.get('error_description') ?? url.searchParams.get('error'));
-      res.statusCode = outcome.ok ? 200 : 400;
-      res.setHeader('content-type', 'text/html; charset=utf-8');
-      res.setHeader('cache-control', 'no-store');
-      res.setHeader('content-security-policy', "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'");
-      res.end(callbackPage(outcome.ok, outcome.ok ? `${outcome.server || 'MCP server'} connected` : 'Sign-in did not complete', outcome.message));
+      await answerCallback(url, res, manager);
       return;
     }
 
@@ -219,7 +224,7 @@ export function createRoute(deps: ApiDeps): WebRoute {
 
     if (path === `${API_BASE}/state`) {
       if (req.method !== 'GET') throw new HttpError(405, 'GET only');
-      authorize(req, false);
+      authorize(req, false, peer);
       const cwd = checkCwd(url.searchParams.get('cwd'));
       const sessionId = checkSession(url.searchParams.get('session'), false);
       const revParam = url.searchParams.get('rev');
@@ -239,7 +244,7 @@ export function createRoute(deps: ApiDeps): WebRoute {
     const handler = handlers[path];
     if (handler) {
       if (req.method !== 'POST') throw new HttpError(405, 'POST only');
-      authorize(req, true);
+      authorize(req, true, peer);
       sendJson(res, 200, await handler(await readJson(req)));
       return;
     }
@@ -250,9 +255,15 @@ export function createRoute(deps: ApiDeps): WebRoute {
   return {
     kind: 'prefix',
     path: ROUTE_PREFIX,
-    async handler(req, res) {
+    // [AGC:START] tool=Cb author=chengyq updated_at=20261230145928星期三
+    // DSH 0.4+ applies this before the handler. The OAuth callback is a
+    // cross-site navigation, so it is answered by the middleware below
+    // before route admission; ping returns only liveness + version.
+    auth: (request) => request.url.pathname === OAUTH_CALLBACK_PATH || request.url.pathname === `${API_BASE}/ping` ? 'anonymous' : 'required',
+    // [AGC:END] updated_at=20261230145928星期三
+    async handler(req, res, peer) {
       try {
-        await handle(req, res);
+        await handle(req, res, peer);
       } catch (error) {
         if (error instanceof HttpError) {
           sendJson(res, error.status, { ok: false, error: error.message, ...(error.code ? { code: error.code } : {}) });
@@ -269,3 +280,57 @@ export function createRoute(deps: ApiDeps): WebRoute {
     },
   };
 }
+
+// [AGC:START] tool=Cb author=chengyq updated_at=20261230145928星期三
+function sendCallbackHtml(res: ServerResponse, ok: boolean, title: string, message: string): void {
+  res.statusCode = ok ? 200 : 400;
+  res.setHeader('content-type', 'text/html; charset=utf-8');
+  res.setHeader('cache-control', 'no-store');
+  res.setHeader('content-security-policy', "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'");
+  res.end(callbackPage(ok, title, message));
+}
+
+async function answerCallback(url: URL, res: ServerResponse, manager: McpMasterManager): Promise<void> {
+  const state = url.searchParams.get('state') ?? '';
+  const outcome = await manager.completeSignIn(state, url.searchParams.get('code'), url.searchParams.get('error_description') ?? url.searchParams.get('error'));
+  sendCallbackHtml(res, outcome.ok, outcome.ok ? `${outcome.server || 'MCP server'} connected` : 'Sign-in did not complete', outcome.message);
+}
+
+/**
+ * DSH 0.4 routes refuse cross-site navigations even when anonymous, while an
+ * OAuth authorization server's redirect is exactly that. Like the built-in
+ * MCP client, answer the callback in the `webserver/request` waterfall before
+ * route admission. The single-use OAuth `state` remains the authorization.
+ */
+export function createOAuthCallbackMiddleware(deps: Pick<ApiDeps, 'manager' | 'logger'>): (req: IncomingMessage, res: ServerResponse, next: () => Promise<void>) => Promise<void> {
+  const { manager, logger } = deps;
+  return async (req, res, next) => {
+    if (req.method !== 'GET' || !req.url?.startsWith(OAUTH_CALLBACK_PATH)) {
+      await next();
+      return;
+    }
+    let url: URL;
+    try {
+      url = new URL(req.url, 'http://localhost');
+    } catch {
+      await next();
+      return;
+    }
+    if (url.pathname !== OAUTH_CALLBACK_PATH) {
+      await next();
+      return;
+    }
+    try {
+      await answerCallback(url, res, manager);
+    } catch (error) {
+      const message = redact((error as Error)?.message ?? error).slice(0, 400);
+      logger.warn(`mcp-master oauth callback: ${message}`);
+      if (res.headersSent) {
+        if (!res.writableEnded) res.end();
+        return;
+      }
+      sendCallbackHtml(res, false, 'Sign-in did not complete', message);
+    }
+  };
+}
+// [AGC:END] updated_at=20261230145928星期三

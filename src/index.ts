@@ -10,13 +10,16 @@
 
 import { realpathSync } from 'node:fs';
 import { resolve, sep } from 'node:path';
-import { createRoute } from './host/api.ts';
+import { createOAuthCallbackMiddleware, createRoute } from './host/api.ts';
 import { DEFAULT_CONFIG_FILES } from './host/config.ts';
 import { loginEnv } from './host/env.ts';
 import type {
-  Agent, AgentRegistry, Connection, HostContext, PluginConfig, ToolRegistry, WebServer, WorkspaceRegistry,
+  Agent, AgentRegistry, Connection, HostContext, PluginConfig, ToolRegistry, WebServer, WorkingDirectoryService,
+  WorkspaceRecord, WorkspaceRegistry,
 } from './host/dsh.ts';
-import { McpMasterManager, type ManagerOptions } from './host/runtime.ts';
+// [AGC:START] tool=Cb author=chengyq updated_at=20261230145927星期三
+import { McpMasterManager, sessionCwd, type ManagerOptions } from './host/runtime.ts';
+// [AGC:END] updated_at=20261230145927星期三
 import { StateStore, defaultGlobalConfigPath, defaultStatePath } from './host/state.ts';
 import type { ToolServices } from './host/tools.ts';
 
@@ -52,6 +55,23 @@ function canonical(path: string): string {
 
 function within(child: string, parent: string): boolean {
   return child === parent || child.startsWith(parent.endsWith(sep) ? parent : parent + sep);
+}
+
+/** Directories owned by a workspace on both DSH 0.4+ and earlier releases. */
+export function workspaceDirectories(ws: WorkspaceRecord, registry: WorkspaceRegistry | undefined): string[] {
+  // [AGC:START] tool=Cb author=chengyq updated_at=20261230145927星期三
+  const dirs: string[] = [];
+  if (typeof ws?.defaultEnvironmentId === 'string' && ws.defaultEnvironmentId) {
+    try {
+      const environment = registry?.environments?.get(ws.defaultEnvironmentId);
+      for (const resource of environment?.resources ?? []) {
+        if (resource?.kind === 'dir' && typeof resource.path === 'string' && resource.path) dirs.push(resource.path);
+      }
+    } catch {}
+  }
+  if (dirs.length === 0 && typeof ws?.path === 'string' && ws.path) dirs.push(ws.path);
+  return dirs;
+  // [AGC:END] updated_at=20261230145927星期三
 }
 
 /** The agent-scoped registry: registrations land in (and die with) that agent's scope. */
@@ -99,13 +119,18 @@ export function apply(ctx: HostContext, config: PluginConfig = {}): void {
     const path = canonical(cwd);
     const registry = ctx.get('workspaceRegistry') as WorkspaceRegistry | undefined;
     const agents = ctx.get('agents') as AgentRegistry | undefined;
+    const workingDirectory = ctx.get('workingDirectory') as WorkingDirectoryService | undefined;
     if (!registry && !agents) return true;
     for (const ws of registry?.list() ?? []) {
-      if (typeof ws?.path === 'string' && ws.path && within(path, canonical(ws.path))) return true;
+      for (const dir of workspaceDirectories(ws, registry)) {
+        if (within(path, canonical(dir))) return true;
+      }
     }
     for (const agent of agents?.list() ?? []) {
-      const agentCwd = agent?.session?.header?.cwd;
-      if (typeof agentCwd === 'string' && agentCwd && canonical(agentCwd) === path) return true;
+      // [AGC:START] tool=Cb author=chengyq updated_at=20261230145927星期三
+      const agentCwd = sessionCwd(agent, workingDirectory);
+      if (agentCwd && canonical(agentCwd) === path) return true;
+      // [AGC:END] updated_at=20261230145927星期三
     }
     return false;
   };
@@ -114,6 +139,7 @@ export function apply(ctx: HostContext, config: PluginConfig = {}): void {
   ctx.effect(() => {
     const fiber = ctx.inject(['webServer'], (inner) => {
       const web = inner.get('webServer') as WebServer;
+      // [AGC:START] tool=Cb author=chengyq updated_at=20261230145927星期三
       inner.effect(() => web.register(createRoute({
         manager,
         logger: ctx.logger,
@@ -121,6 +147,8 @@ export function apply(ctx: HostContext, config: PluginConfig = {}): void {
         isKnownPath,
         version: VERSION,
       })), 'mcp-master: routes');
+      inner.effect(() => inner.on('webserver/request', createOAuthCallbackMiddleware({ manager, logger: ctx.logger })), 'mcp-master: oauth callback');
+      // [AGC:END] updated_at=20261230145927星期三
     });
     return () => fiber.dispose();
   }, 'mcp-master: webserver');
